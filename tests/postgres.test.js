@@ -46,6 +46,22 @@ test("normalized persistence is transactional, parameterized, and keeps partial 
   } finally { pool.connect = originalConnect; }
 });
 
+test("changed-file persistence binds source values and run ID", async () => {
+  const data = normalized();
+  data.changed_files = [{ entity_id: "owner/repo#changed:1", repository_key: "owner/repo", source_entity_type: "commit", source_entity_id: "owner/repo#commit:abc", path: "src/app.js", status: "modified", additions: 2, deletions: 1, source_system: "github", source_endpoint: "github.commit", source_url: "https://github.com/owner/repo/commit/abc" }];
+  const queries = [];
+  const client = { async query(sql, values) { queries.push({ sql, values }); return { rows: [], rowCount: 1 }; }, release() {} };
+  const originalConnect = pool.connect;
+  pool.connect = async () => client;
+  try {
+    await persistNormalized(data);
+    const changedFile = queries.find(({ sql }) => sql.includes("INSERT INTO changed_file_observations"));
+    assert.ok(changedFile);
+    assert.equal(changedFile.values.at(-1), "run-1");
+    assert.doesNotMatch(changedFile.sql, /\$13\b/);
+  } finally { pool.connect = originalConnect; }
+});
+
 test("invalid evidence is rejected and transaction rolled back", async () => {
   const queries = [];
   const client = { async query(sql) { queries.push(sql); return { rows: [] }; }, release() {} };
