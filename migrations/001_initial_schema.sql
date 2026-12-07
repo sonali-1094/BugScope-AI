@@ -231,5 +231,3 @@ CREATE TABLE IF NOT EXISTS similar_bugs (
   FOREIGN KEY (repository_key, bug_id) REFERENCES bugs(repository_key, id) ON DELETE CASCADE,
   FOREIGN KEY (repository_key, similar_bug_id) REFERENCES bugs(repository_key, id) ON DELETE CASCADE
 );
-
-\n

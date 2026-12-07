@@ -310,7 +310,7 @@ def analyze_repository(request: RepositoryRequest):
                     ingest_url,
                     json={"schema_version": 1, "analysis": normalized_analysis.model_dump(mode="json")},
                     headers={"Authorization": f"Bearer {ingest_token}"},
-                    timeout=(3, 30),
+                    timeout=(3, 120),
                 )
                 response.raise_for_status()
                 ingest_result = response.json()

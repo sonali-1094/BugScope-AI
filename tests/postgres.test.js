@@ -5,7 +5,7 @@ const test = require("node:test");
 
 process.env.DATABASE_URL ||= "postgresql://test:test@127.0.0.1/test";
 const { getPool } = require("../config/db");
-const { persistNormalized, formatBug } = require("../repositories/postgres");
+const { persistNormalized, formatBug, bugSimilarity } = require("../repositories/postgres");
 
 const pool = getPool();
 function normalized(evidence = []) {
@@ -56,6 +56,20 @@ test("invalid evidence is rejected and transaction rolled back", async () => {
     assert.ok(queries.includes("ROLLBACK"));
     assert.ok(!queries.includes("COMMIT"));
   } finally { pool.connect = originalConnect; }
+});
+
+test("bug-family migration declares repository-scoped deduplication", () => {
+  const sql = fs.readFileSync(path.join(__dirname, "..", "migrations", "002_bug_family_deduplication.sql"), "utf8");
+  assert.match(sql, /UNIQUE INDEX IF NOT EXISTS bug_families_repository_name_unique/);
+  assert.match(sql, /ON bug_families\(repository_key, name\)/);
+});
+
+test("bug similarity ranks matching issue text above unrelated text", () => {
+  const loginCrash = { title: "Login crashes", body: "Authentication page crashes after submit", labels: ["bug"] };
+  const loginError = { title: "Login error", body: "Authentication submit crashes", labels: ["bug"] };
+  const chartIssue = { title: "Chart rendering", body: "Dashboard graph missing in Firefox", labels: ["bug"] };
+  assert.ok(bugSimilarity(loginCrash, loginError) > bugSimilarity(loginCrash, chartIssue));
+  assert.ok(Math.abs(bugSimilarity(loginCrash, loginCrash) - 1) < 1e-12);
 });
 
 test("legacy bug serializer keeps the endpoint envelope fields", () => {

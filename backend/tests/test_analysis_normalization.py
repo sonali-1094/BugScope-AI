@@ -118,7 +118,8 @@ class AnalysisNormalizationIntegrationTests(unittest.TestCase):
         return response, captured_payloads, normalized_results, calls, normalizer_mock, logger_mock
 
     def test_successful_analysis_normalizes_collected_payload_without_changing_api_contract(self):
-        response, payloads, _, collector_calls, normalizer_mock, _ = self._analyze()
+        with patch.dict("os.environ", {"BUGSCOPE_INGEST_TOKEN": ""}):
+            response, payloads, _, collector_calls, normalizer_mock, _ = self._analyze()
 
         self.assertEqual(normalizer_mock.call_count, 1)
         self.assertEqual(payloads[0], response)
@@ -184,6 +185,28 @@ class AnalysisNormalizationIntegrationTests(unittest.TestCase):
         self.assertEqual(response["persistence"]["status"], "persisted")
         self.assertEqual(response["persistence"]["run_id"], normalized[0].collection_run.run_id)
         self.assertEqual(post.call_count, 1)
+
+    def test_ingest_request_includes_bearer_authorization_header(self):
+        def acknowledge(*_args, **kwargs):
+            analysis = kwargs["json"]["analysis"]
+            return Mock(
+                raise_for_status=Mock(),
+                json=Mock(return_value={
+                    "persisted": True,
+                    "run_id": analysis["collection_run"]["run_id"],
+                    "repository_key": analysis["repository"]["repository_key"],
+                }),
+            )
+
+        with patch.dict("os.environ", {"BUGSCOPE_INGEST_TOKEN": "test-only-token"}), \
+             patch("app.api.repositories.requests.post", side_effect=acknowledge) as post:
+            self._analyze()
+
+        self.assertEqual(
+            post.call_args.kwargs["headers"]["Authorization"],
+            "Bearer test-only-token",
+        )
+        self.assertEqual(post.call_args.kwargs["timeout"], (3, 120))
 
     def test_http_success_without_matching_persistence_ack_is_reported_failed(self):
         fake_response = Mock(raise_for_status=Mock(), json=Mock(return_value={"ok": True}))

@@ -2,6 +2,38 @@ const { getPool } = require("../config/db");
 
 function json(value) { return JSON.stringify(value ?? null); }
 
+function tokenizeBugText(issue) {
+  return String(`${issue.title || ""} ${issue.body || ""} ${(issue.labels || []).join(" ")}`)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((word) => word.length > 2);
+}
+
+function bugSimilarity(left, right) {
+  const leftTerms = tokenizeBugText(left);
+  const rightTerms = tokenizeBugText(right);
+  if (!leftTerms.length || !rightTerms.length) return 0;
+  const leftVector = new Map();
+  const rightVector = new Map();
+  for (const term of leftTerms) leftVector.set(term, (leftVector.get(term) || 0) + 1);
+  for (const term of rightTerms) rightVector.set(term, (rightVector.get(term) || 0) + 1);
+  let dot = 0;
+  for (const [term, count] of leftVector) dot += count * (rightVector.get(term) || 0);
+  const leftMagnitude = Math.sqrt([...leftVector.values()].reduce((sum, count) => sum + count * count, 0));
+  const rightMagnitude = Math.sqrt([...rightVector.values()].reduce((sum, count) => sum + count * count, 0));
+  return dot / (leftMagnitude * rightMagnitude);
+}
+
+function familyName(issues) {
+  const titles = issues.map((issue) => issue.title).filter(Boolean);
+  if (!titles.length) return "Similar bugs";
+  const words = titles[0].toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter((word) => word.length > 2);
+  const common = [...new Set(words)].filter((word) => titles.slice(1).every((title) => title.toLowerCase().includes(word)));
+  return common.length ? common.slice(0, 3).join(" ") : titles[0].slice(0, 80);
+}
+
 async function persistNormalized(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) throw Object.assign(new Error("Normalized analysis must be an object"), { status: 400 });
   const repository = data.repository;
@@ -25,6 +57,7 @@ async function persistNormalized(data) {
       ON CONFLICT(repository_key) DO UPDATE SET full_name=EXCLUDED.full_name, canonical_url=COALESCE(EXCLUDED.canonical_url,repositories.canonical_url), description=COALESCE(EXCLUDED.description,repositories.description), primary_language=COALESCE(EXCLUDED.primary_language,repositories.primary_language), visibility=COALESCE(EXCLUDED.visibility,repositories.visibility), is_private=COALESCE(EXCLUDED.is_private,repositories.is_private), default_branch=COALESCE(EXCLUDED.default_branch,repositories.default_branch), stars=COALESCE(EXCLUDED.stars,repositories.stars), forks=COALESCE(EXCLUDED.forks,repositories.forks), open_issues_count=COALESCE(EXCLUDED.open_issues_count,repositories.open_issues_count), updated_at=now()`,
     [repository.repository_key, repository.owner, repository.name, repository.full_name, repository.canonical_url, repository.description, repository.primary_language, repository.visibility, repository.is_private, repository.default_branch, repository.stars, repository.forks, repository.open_issues_count, repository.source_system, repository.source_endpoint, repository.source_url]);
 
+    const classifiedBugs = [];
     for (const issue of data.issues || []) {
       if (issue.repository_key !== repository.repository_key) throw Object.assign(new Error("Issue repository mismatch"), { status: 400 });
       const { rows } = await client.query(`INSERT INTO issues(entity_id,repository_key,number,title,body,state,source_created_at,closed_at,labels,author,comments,url,source_system,source_endpoint,source_url,last_seen_run_id)
@@ -32,9 +65,60 @@ async function persistNormalized(data) {
         ON CONFLICT(repository_key,number) DO UPDATE SET entity_id=EXCLUDED.entity_id,title=COALESCE(EXCLUDED.title,issues.title),body=COALESCE(EXCLUDED.body,issues.body),state=COALESCE(EXCLUDED.state,issues.state),source_created_at=COALESCE(EXCLUDED.source_created_at,issues.source_created_at),closed_at=COALESCE(EXCLUDED.closed_at,issues.closed_at),labels=CASE WHEN cardinality(EXCLUDED.labels)>0 THEN EXCLUDED.labels ELSE issues.labels END,author=COALESCE(EXCLUDED.author,issues.author),comments=COALESCE(EXCLUDED.comments,issues.comments),url=COALESCE(EXCLUDED.url,issues.url),source_endpoint=EXCLUDED.source_endpoint,source_url=COALESCE(EXCLUDED.source_url,issues.source_url),last_seen_run_id=EXCLUDED.last_seen_run_id,updated_at=now() RETURNING id`,
       [issue.entity_id, issue.repository_key, issue.number, issue.title, issue.body, issue.state, issue.created_at, issue.closed_at, issue.labels, issue.author, issue.comments, issue.source_url, issue.source_system, issue.source_endpoint, issue.source_url, runId]);
       const isBug = (issue.labels || []).some((label) => ["bug", "type: bug"].includes(label.toLowerCase()));
-      if (isBug) await client.query(`INSERT INTO bugs(repository_key,number,title,body,labels,state,source_created_at,closed_at,url,issue_id)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(repository_key,number) DO UPDATE SET title=COALESCE(EXCLUDED.title,bugs.title),body=COALESCE(EXCLUDED.body,bugs.body),labels=CASE WHEN cardinality(EXCLUDED.labels)>0 THEN EXCLUDED.labels ELSE bugs.labels END,state=COALESCE(EXCLUDED.state,bugs.state),source_created_at=COALESCE(EXCLUDED.source_created_at,bugs.source_created_at),closed_at=COALESCE(EXCLUDED.closed_at,bugs.closed_at),url=COALESCE(EXCLUDED.url,bugs.url),issue_id=EXCLUDED.issue_id,updated_at=now()`,
-      [issue.repository_key, issue.number, issue.title, issue.body, issue.labels, issue.state, issue.created_at, issue.closed_at, issue.source_url, rows[0].id]);
+      if (isBug) {
+        const bugResult = await client.query(`INSERT INTO bugs(repository_key,number,title,body,labels,state,source_created_at,closed_at,url,issue_id)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(repository_key,number) DO UPDATE SET title=COALESCE(EXCLUDED.title,bugs.title),body=COALESCE(EXCLUDED.body,bugs.body),labels=CASE WHEN cardinality(EXCLUDED.labels)>0 THEN EXCLUDED.labels ELSE bugs.labels END,state=COALESCE(EXCLUDED.state,bugs.state),source_created_at=COALESCE(EXCLUDED.source_created_at,bugs.source_created_at),closed_at=COALESCE(EXCLUDED.closed_at,bugs.closed_at),url=COALESCE(EXCLUDED.url,bugs.url),issue_id=EXCLUDED.issue_id,updated_at=now() RETURNING id`,
+        [issue.repository_key, issue.number, issue.title, issue.body, issue.labels, issue.state, issue.created_at, issue.closed_at, issue.source_url, rows[0]?.id]);
+        if (bugResult.rows[0]?.id) classifiedBugs.push({ issue, bugId: bugResult.rows[0].id });
+      }
+    }
+
+    const neighbors = new Map();
+    for (let leftIndex = 0; leftIndex < classifiedBugs.length; leftIndex += 1) {
+      const left = classifiedBugs[leftIndex];
+      for (let rightIndex = leftIndex + 1; rightIndex < classifiedBugs.length; rightIndex += 1) {
+        const right = classifiedBugs[rightIndex];
+        const score = bugSimilarity(left.issue, right.issue);
+        if (score >= 0.35) {
+          neighbors.set(left.bugId, [...(neighbors.get(left.bugId) || []), right]);
+          neighbors.set(right.bugId, [...(neighbors.get(right.bugId) || []), left]);
+        }
+      }
+    }
+
+    const visited = new Set();
+    for (const bug of classifiedBugs) {
+      if (visited.has(bug.bugId)) continue;
+      const group = [];
+      const pending = [bug];
+      while (pending.length) {
+        const current = pending.pop();
+        if (visited.has(current.bugId)) continue;
+        visited.add(current.bugId);
+        group.push(current);
+        pending.push(...(neighbors.get(current.bugId) || []).filter((neighbor) => !visited.has(neighbor.bugId)));
+      }
+      if (group.length > 1) {
+        const familyNameValue = familyName(group.map((item) => item.issue));
+        let familyResult = await client.query(`SELECT id FROM bug_families WHERE repository_key=$1 AND name=$2`,
+          [repository.repository_key, familyNameValue]);
+        if (!familyResult.rows[0]?.id) {
+          familyResult = await client.query(`INSERT INTO bug_families(repository_key,name,evolution_summary) VALUES($1,$2,$3) RETURNING id`,
+            [repository.repository_key, familyNameValue, null]);
+        }
+        if (familyResult.rows[0]?.id) {
+          for (const member of group) {
+            await client.query(`INSERT INTO bug_family_members(repository_key,bug_family_id,bug_id) VALUES($1,$2,$3) ON CONFLICT(bug_family_id,bug_id) DO NOTHING`,
+              [repository.repository_key, familyResult.rows[0].id, member.bugId]);
+          }
+        }
+      }
+      for (const similar of (neighbors.get(bug.bugId) || []).slice(0, 5)) {
+        await client.query(`INSERT INTO similar_bugs(repository_key,bug_id,similar_bug_id) VALUES($1,$2,$3) ON CONFLICT(bug_id,similar_bug_id) DO NOTHING`,
+          [repository.repository_key, bug.bugId, similar.bugId]);
+        await client.query(`INSERT INTO similar_bugs(repository_key,bug_id,similar_bug_id) VALUES($1,$2,$3) ON CONFLICT(bug_id,similar_bug_id) DO NOTHING`,
+          [repository.repository_key, similar.bugId, bug.bugId]);
+      }
     }
 
     for (const pr of data.pull_requests || []) {
@@ -86,4 +170,4 @@ function formatBug({ recordCreatedAt, ...bug }) {
   return { ...bug, createdAt: bug.createdAt || recordCreatedAt };
 }
 
-module.exports = { persistNormalized, listBugs, formatBug };
+module.exports = { persistNormalized, listBugs, formatBug, bugSimilarity, familyName };
