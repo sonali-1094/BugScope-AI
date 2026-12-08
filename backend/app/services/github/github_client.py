@@ -10,8 +10,9 @@ from dotenv import load_dotenv
 BACKEND_DIR = Path(__file__).resolve().parents[3]
 PROJECT_DIR = BACKEND_DIR.parent
 
-load_dotenv(BACKEND_DIR / ".env")
-load_dotenv(PROJECT_DIR / ".env")
+load_dotenv(PROJECT_DIR / ".env", override=False)
+if not os.getenv("GITHUB_TOKEN"):
+    load_dotenv(BACKEND_DIR / ".env", override=True)
 
 GITHUB_API_BASE_URL = "https://api.github.com"
 REQUEST_TIMEOUT = (5, 30)

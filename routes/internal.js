@@ -22,7 +22,7 @@ router.post("/normalized-analysis", (req, res, next) => {
     return res.status(200).json(result);
   } catch (error) {
     const status = error.status || 500;
-    if (status === 500) console.error(`[ingest] normalized persistence failed (${error.code || error.name})`);
+    if (status === 500) console.error(`[ingest] normalized persistence failed (${error.code || error.name}: ${error.message || "unknown error"})`);
     return res.status(status).json({ error: status === 500 ? "Normalized data could not be persisted" : error.message });
   }
 });
