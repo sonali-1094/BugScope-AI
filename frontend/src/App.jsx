@@ -1,11 +1,13 @@
 import { useState } from 'react'
-import { analyzeRepository, validateRepositoryUrl } from './services/api.js'
+import HistoricalIntelligenceView from './components/HistoricalIntelligenceView.jsx'
+import { analyzeRepository, fetchHistoricalIntelligence, validateRepositoryUrl } from './services/api.js'
 
 const navigation = [
   { id: 'overview', label: 'Overview', glyph: '◫' },
   { id: 'issues', label: 'Issues', glyph: '◎' },
   { id: 'pulls', label: 'Pull requests', glyph: '⇄' },
   { id: 'relationships', label: 'Relationships', glyph: '⌘' },
+  { id: 'intelligence', label: 'Historical intelligence', glyph: '◈' },
 ]
 
 function formatDate(value) {
@@ -87,10 +89,39 @@ function App() {
   const [requestError, setRequestError] = useState('')
   const [loading, setLoading] = useState(false)
   const [analysis, setAnalysis] = useState(null)
+  const [intelligence, setIntelligence] = useState(null)
+  const [intelligenceLoading, setIntelligenceLoading] = useState(false)
+  const [intelligenceError, setIntelligenceError] = useState('')
+  const [similarityThreshold, setSimilarityThreshold] = useState(0.55)
   const [issueQuery, setIssueQuery] = useState('')
   const [issueState, setIssueState] = useState('all')
   const [pullQuery, setPullQuery] = useState('')
   const [pullState, setPullState] = useState('all')
+
+  async function runHistoricalIntelligence(threshold = similarityThreshold, nextAnalysis = analysis) {
+    if (!nextAnalysis?.repository) return
+    setIntelligenceError('')
+    setIntelligenceLoading(true)
+    try {
+      const result = await fetchHistoricalIntelligence({
+        repository: nextAnalysis.repository,
+        analysis: nextAnalysis,
+        similarityThreshold: threshold,
+      })
+      setIntelligence(result)
+    } catch (error) {
+      setIntelligenceError(error.message || 'Could not run Historical Intelligence.')
+    } finally {
+      setIntelligenceLoading(false)
+    }
+  }
+
+  function handleSelectView(viewId) {
+    setActiveView(viewId)
+    if (viewId === 'intelligence' && analysis && !intelligence && !intelligenceLoading) {
+      runHistoricalIntelligence(similarityThreshold, analysis)
+    }
+  }
 
   async function submitAnalysis(event) {
     event.preventDefault()
@@ -100,6 +131,8 @@ function App() {
     if (validationMessage) return
 
     setLoading(true)
+    setIntelligence(null)
+    setIntelligenceError('')
     try {
       const nextAnalysis = await analyzeRepository(repositoryUrl)
       setAnalysis(nextAnalysis)
@@ -136,11 +169,12 @@ function App() {
         <div className="workspace-label">WORKSPACE</div>
         <nav className="side-nav" aria-label="Main navigation">
           {navigation.map((item) => (
-            <button key={item.id} className={`nav-item ${activeView === item.id ? 'active' : ''}`} onClick={() => setActiveView(item.id)}>
+            <button key={item.id} className={`nav-item ${activeView === item.id ? 'active' : ''}`} onClick={() => handleSelectView(item.id)}>
               <span className="nav-glyph" aria-hidden="true">{item.glyph}</span>
               <span>{item.label}</span>
               {item.id === 'issues' && analysis && <span className="nav-count">{analysis.counts?.issues ?? issues.length}</span>}
               {item.id === 'pulls' && analysis && <span className="nav-count">{analysis.counts?.pull_requests ?? pullRequests.length}</span>}
+              {item.id === 'intelligence' && intelligence && <span className="nav-count">{intelligence.summary?.bug_families_count ?? 0}</span>}
             </button>
           ))}
         </nav>
@@ -208,10 +242,22 @@ function App() {
           ) : analysis ? (
             <>
               <StatusBanner analysis={analysis} />
-              {activeView === 'overview' && <Overview analysis={analysis} onNavigate={setActiveView} />}
+              {activeView === 'overview' && <Overview analysis={analysis} onNavigate={handleSelectView} />}
               {activeView === 'issues' && <IssuesView issues={issueRows} query={issueQuery} setQuery={setIssueQuery} state={issueState} setState={setIssueState} total={issues.length} />}
               {activeView === 'pulls' && <PullRequestsView pulls={pullRows} query={pullQuery} setQuery={setPullQuery} state={pullState} setState={setPullState} total={pullRequests.length} />}
               {activeView === 'relationships' && <RelationshipsView analysis={analysis} />}
+              {activeView === 'intelligence' && (
+                <HistoricalIntelligenceView
+                  repository={analysis.repository}
+                  analysis={analysis}
+                  intelligence={intelligence}
+                  loading={intelligenceLoading}
+                  error={intelligenceError}
+                  similarityThreshold={similarityThreshold}
+                  onThresholdChange={setSimilarityThreshold}
+                  onRunIntelligence={(threshold) => runHistoricalIntelligence(threshold, analysis)}
+                />
+              )}
             </>
           ) : null}
 
@@ -250,6 +296,7 @@ function Overview({ analysis, onNavigate }) {
             <button onClick={() => onNavigate('issues')}><span className="report-index">01</span><span className="report-name">Historical issues</span><strong>{counts.issues ?? analysis.issues.length}</strong><span className="report-arrow">↗</span></button>
             <button onClick={() => onNavigate('pulls')}><span className="report-index">02</span><span className="report-name">Pull requests</span><strong>{counts.pull_requests ?? analysis.pull_requests.length}</strong><span className="report-arrow">↗</span></button>
             <button onClick={() => onNavigate('relationships')}><span className="report-index">03</span><span className="report-name">PR relationships</span><strong>{counts.relationships ?? analysis.relationships.length}</strong><span className="report-arrow">↗</span></button>
+            <button onClick={() => onNavigate('intelligence')}><span className="report-index">04</span><span className="report-name">Historical intelligence (AI)</span><strong>Screen 4</strong><span className="report-arrow">↗</span></button>
           </div>
         </div>
         <div className="section-panel notes-panel">

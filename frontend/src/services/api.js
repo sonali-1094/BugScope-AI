@@ -96,3 +96,65 @@ export async function analyzeRepository(repositoryUrl, signal) {
   }
   return normalizeAnalysis(body)
 }
+
+async function postIntelligence(path, payload, signal) {
+  let response
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    })
+  } catch (error) {
+    if (error.name === 'AbortError') throw error
+    throw new Error(`Could not connect to BugScope API at ${API_BASE_URL}. Confirm the backend is running.`)
+  }
+
+  let body
+  try {
+    body = await response.json()
+  } catch {
+    throw new Error('The backend returned an unreadable intelligence response.')
+  }
+
+  if (!response.ok) {
+    const detail = typeof body?.detail === 'string' ? body.detail : ''
+    throw new Error(detail || `Intelligence request failed with status ${response.status}.`)
+  }
+  return body
+}
+
+export async function fetchHistoricalIntelligence(
+  { repository, analysis = null, similarityThreshold = 0.55, usePostgres = true },
+  signal
+) {
+  return postIntelligence(
+    '/api/intelligence/historical',
+    {
+      repository,
+      similarity_threshold: similarityThreshold,
+      use_postgres: usePostgres,
+      analysis,
+    },
+    signal
+  )
+}
+
+export async function searchSimilarBugs(
+  { repository, queryText, analysis = null, topK = 5, minSimilarity = 0.35, usePostgres = true },
+  signal
+) {
+  return postIntelligence(
+    '/api/intelligence/similar-bugs',
+    {
+      repository,
+      query_text: queryText,
+      top_k: topK,
+      min_similarity: minSimilarity,
+      use_postgres: usePostgres,
+      analysis,
+    },
+    signal
+  )
+}

@@ -1,7 +1,7 @@
 const express = require("express");
 const router = express.Router();
 
-const { listBugs } = require("../repositories/postgres");
+const { listBugs, getRepositoryHistory } = require("../repositories/postgres");
 const { getPool } = require("../config/db");
 
 // Keep a clear response for older clients without maintaining a second writer.
@@ -32,6 +32,25 @@ router.get("/commits", async (req, res) => {
   } catch (error) {
     console.error(`[api] commit query failed (${error.code || error.name})`);
     res.status(503).json({ error: "Commit records are temporarily unavailable" });
+  }
+});
+
+// GET /api/history?repo=owner/repo
+router.get("/history", async (req, res) => {
+  try {
+    const repo = req.query.repo;
+    if (!repo || typeof repo !== "string" || !repo.trim()) {
+      return res.status(400).json({ error: "Query parameter 'repo' (owner/name) is required" });
+    }
+    const history = await getRepositoryHistory(repo);
+    if (!history) {
+      return res.status(404).json({ error: "No persisted history found for this repository" });
+    }
+    return res.json(history);
+  } catch (error) {
+    const status = error.status || 503;
+    console.error(`[api] history query failed (${error.code || error.name})`);
+    return res.status(status).json({ error: status === 400 ? error.message : "Repository history is temporarily unavailable" });
   }
 });
 

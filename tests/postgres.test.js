@@ -5,7 +5,7 @@ const test = require("node:test");
 
 process.env.DATABASE_URL ||= "postgresql://test:test@127.0.0.1/test";
 const { getPool } = require("../config/db");
-const { persistNormalized, formatBug, bugSimilarity } = require("../repositories/postgres");
+const { persistNormalized, formatBug, bugSimilarity, getRepositoryHistory } = require("../repositories/postgres");
 
 const pool = getPool();
 function normalized(evidence = []) {
@@ -92,4 +92,37 @@ test("legacy bug serializer keeps the endpoint envelope fields", () => {
   const bug = formatBug({ _id: "42", __v: 0, repo: "owner/repo", number: 7, title: "Issue", body: "", labels: ["bug"], state: "closed", createdAt: null, closedAt: null, url: null, embedding: [], componentIds: [], fixCommitShas: [], familyId: null, similarBugIds: [], fixEffectivenessScore: null, recordCreatedAt: "2025-01-01T00:00:00Z", updatedAt: "2025-01-02T00:00:00Z" });
   assert.deepEqual(Object.keys(bug), ["_id", "__v", "repo", "number", "title", "body", "labels", "state", "createdAt", "closedAt", "url", "embedding", "componentIds", "fixCommitShas", "familyId", "similarBugIds", "fixEffectivenessScore", "updatedAt"]);
   assert.equal(bug.createdAt, "2025-01-01T00:00:00Z");
+});
+
+test("getRepositoryHistory assembles persisted issues, commits, and PR changed files", async () => {
+  const originalQuery = pool.query;
+  pool.query = async (sql) => {
+    if (sql.includes("FROM repositories")) {
+      return { rows: [{ repository_key: "owner/repo", owner: "owner", name: "repo", full_name: "owner/repo", canonical_url: "https://github.com/owner/repo" }] };
+    }
+    if (sql.includes("FROM issues")) {
+      return { rows: [{ entity_id: "owner/repo#issue:1", number: 1, title: "Session expires", body: "Timeout", state: "open", created_at: "2026-01-01T00:00:00Z", labels: ["bug"] }] };
+    }
+    if (sql.includes("FROM bugs")) {
+      return { rows: [{ number: 1, embedding: [0.1, 0.2], fix_commit_shas: [], fix_effectiveness_score: 90 }] };
+    }
+    if (sql.includes("FROM pull_requests")) {
+      return { rows: [{ entity_id: "owner/repo#pr:2", number: 2, title: "Fix session", state: "closed", merged: true, merged_at: "2026-01-02T00:00:00Z" }] };
+    }
+    if (sql.includes("FROM commits")) {
+      return { rows: [{ entity_id: "owner/repo#commit:abc", sha: "a".repeat(40), message: "Closes #1" }] };
+    }
+    if (sql.includes("FROM changed_file_observations")) {
+      return { rows: [{ source_entity_type: "pull_request", source_entity_id: "owner/repo#pr:2", path: "session.py", status: "modified", additions: 5, deletions: 1 }] };
+    }
+    return { rows: [] };
+  };
+  try {
+    const history = await getRepositoryHistory("Owner/Repo");
+    assert.equal(history.repository, "owner/repo");
+    assert.equal(history.issues[0].embedding.length, 2);
+    assert.deepEqual(history.relationships[0].changed_files, ["session.py"]);
+  } finally {
+    pool.query = originalQuery;
+  }
 });

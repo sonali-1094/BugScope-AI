@@ -170,4 +170,153 @@ function formatBug({ recordCreatedAt, ...bug }) {
   return { ...bug, createdAt: bug.createdAt || recordCreatedAt };
 }
 
-module.exports = { persistNormalized, listBugs, formatBug, bugSimilarity, familyName };
+async function getRepositoryHistory(repo) {
+  if (!repo || typeof repo !== "string" || !repo.trim()) {
+    throw Object.assign(new Error("Repository name is required"), { status: 400 });
+  }
+  const repositoryKey = repo.trim().toLowerCase();
+  const pool = getPool();
+
+  const repoResult = await pool.query(
+    `SELECT repository_key, owner, name, full_name, canonical_url, description, primary_language
+     FROM repositories WHERE repository_key = $1`,
+    [repositoryKey]
+  );
+  if (!repoResult.rows.length) {
+    return null;
+  }
+
+  const [issuesRes, bugsRes, prsRes, commitsRes, filesRes, relsRes] = await Promise.all([
+    pool.query(
+      `SELECT entity_id, number, title, body, state, source_created_at AS created_at, closed_at, labels, author, comments, url AS html_url
+       FROM issues WHERE repository_key = $1 ORDER BY source_created_at DESC NULLS LAST LIMIT 500`,
+      [repositoryKey]
+    ),
+    pool.query(
+      `SELECT number, embedding, fix_commit_shas, fix_effectiveness_score
+       FROM bugs WHERE repository_key = $1`,
+      [repositoryKey]
+    ),
+    pool.query(
+      `SELECT entity_id, number, title, body AS description, state, merged, merged_at, source_created_at AS created_at, source_updated_at AS updated_at, author, commits_count, changed_files_count, source_url AS html_url
+       FROM pull_requests WHERE repository_key = $1 ORDER BY source_created_at DESC NULLS LAST LIMIT 200`,
+      [repositoryKey]
+    ),
+    pool.query(
+      `SELECT entity_id, sha, message, author, authored_at AS date, source_url AS html_url
+       FROM commits WHERE repository_key = $1 ORDER BY authored_at DESC NULLS LAST LIMIT 300`,
+      [repositoryKey]
+    ),
+    pool.query(
+      `SELECT source_entity_type, source_entity_id, path, status, additions, deletions
+       FROM changed_file_observations WHERE repository_key = $1`,
+      [repositoryKey]
+    ),
+    pool.query(
+      `SELECT source_entity_type, source_entity_id, target_entity_type, target_entity_id, target_repository_key, relation_type, evidence
+       FROM relationships WHERE repository_key = $1`,
+      [repositoryKey]
+    ),
+  ]);
+
+  const bugByNumber = new Map(bugsRes.rows.map((row) => [row.number, row]));
+  const issues = issuesRes.rows.map((issue) => {
+    const bugMeta = bugByNumber.get(issue.number);
+    return {
+      ...issue,
+      issue_number: issue.number,
+      embedding: bugMeta?.embedding || null,
+      fix_commit_shas: bugMeta?.fix_commit_shas || [],
+      fix_effectiveness_score: bugMeta?.fix_effectiveness_score ?? null,
+    };
+  });
+
+  const filesBySource = new Map();
+  for (const file of filesRes.rows) {
+    const key = `${file.source_entity_type}:${file.source_entity_id}`;
+    const list = filesBySource.get(key) || [];
+    list.push({
+      filename: file.path,
+      status: file.status,
+      additions: file.additions ?? 0,
+      deletions: file.deletions ?? 0,
+    });
+    filesBySource.set(key, list);
+  }
+
+  const commits = commitsRes.rows.map((commit) => ({
+    ...commit,
+    changed_files: filesBySource.get(`commit:${commit.entity_id}`) || [],
+  }));
+
+  const prByEntityId = new Map(prsRes.rows.map((pr) => [pr.entity_id, pr]));
+  const commitByEntityId = new Map(commits.map((commit) => [commit.entity_id, commit]));
+
+  const relMap = new Map();
+  for (const pr of prsRes.rows) {
+    relMap.set(pr.entity_id, {
+      repository: repoResult.rows[0].full_name,
+      pull_request_number: pr.number,
+      pull_request_title: pr.title,
+      pull_request_state: pr.state,
+      merged_at: pr.merged_at,
+      commits: [],
+      changed_files: (filesBySource.get(`pull_request:${pr.entity_id}`) || []).map((f) => f.filename),
+      changed_file_details: filesBySource.get(`pull_request:${pr.entity_id}`) || [],
+      issue_references: [],
+    });
+  }
+
+  const issueNumberByEntityId = new Map(issuesRes.rows.map((issue) => [issue.entity_id, issue.number]));
+  for (const edge of relsRes.rows) {
+    if (edge.source_entity_type === "pull_request" && relMap.has(edge.source_entity_id)) {
+      const entry = relMap.get(edge.source_entity_id);
+      if (edge.relation_type === "pull_request_contains_commit") {
+        const commit = commitByEntityId.get(edge.target_entity_id);
+        if (commit) {
+          entry.commits.push({
+            commit_sha: commit.sha,
+            message: commit.message,
+            author: commit.author,
+            date: commit.date,
+            changed_files: commit.changed_files,
+          });
+        }
+      } else if (edge.relation_type === "explicitly_references_issue") {
+        const issueNumber = issueNumberByEntityId.get(edge.target_entity_id);
+        if (issueNumber) {
+          entry.issue_references.push({
+            repository: edge.target_repository_key,
+            issue_number: issueNumber,
+            relationship: "explicit_closing_reference",
+          });
+        }
+      }
+    } else if (edge.source_entity_type === "commit" && edge.relation_type === "explicitly_references_issue") {
+      const commit = commitByEntityId.get(edge.source_entity_id);
+      const issueNumber = issueNumberByEntityId.get(edge.target_entity_id);
+      if (commit && issueNumber) {
+        commit.issue_references = commit.issue_references || [];
+        commit.issue_references.push({
+          repository: edge.target_repository_key,
+          issue_number: issueNumber,
+          relationship: "explicit_closing_reference",
+          source_commit_sha: commit.sha,
+        });
+      }
+    }
+  }
+
+  return {
+    source: "postgresql",
+    repository: repoResult.rows[0].full_name,
+    repository_url: repoResult.rows[0].canonical_url,
+    repository_details: repoResult.rows[0],
+    issues,
+    pull_requests: prsRes.rows,
+    commits,
+    relationships: [...relMap.values()],
+  };
+}
+
+module.exports = { persistNormalized, listBugs, formatBug, bugSimilarity, familyName, getRepositoryHistory };
